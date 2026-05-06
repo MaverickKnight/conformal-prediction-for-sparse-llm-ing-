@@ -1,43 +1,89 @@
-import pickle 
+import pickle
 import json
 import os
 import numpy as np
 from sklearn.model_selection import train_test_split
 from collections import Counter
 import argparse
+from sample_selection import build_output_suffix, get_demo_ids_from_source, select_eval_data
 
 options = ["A", "B", "C", "D", "E", "F"]
-ids_to_remove = [1, 3, 5, 7, 9] # remove data points that have been used as demonstration data
 
 def softmax(x):
     e_x = np.exp(x - np.max(x))
     return e_x / e_x.sum()
 
-def get_raw_data(raw_data_dir, data_name, cal_ratio):
+def normalize_model_name(model_name):
+    return os.path.basename(str(model_name).rstrip("/"))
+
+
+def get_raw_data(raw_data_dir, data_name, cal_ratio, few_shot, sample_size):
     """
     Get raw data from the json file and split it into a calibration set and a test set.
     """
-    raw_data = json.load(open(os.path.join(raw_data_dir, data_name+".json"), "r"))
-    raw_data = [item for idx, item in enumerate(raw_data) if idx not in ids_to_remove]
+    with open(os.path.join(raw_data_dir, data_name + ".json"), "r") as f:
+        raw_data = json.load(f)
+    demo_ids = get_demo_ids_from_source(raw_data[0]["source"], few_shot)
+    raw_data = select_eval_data(raw_data, sample_size, demo_ids)
     cal_raw_data, test_raw_data = train_test_split(raw_data, train_size=cal_ratio, random_state=42)
-    print(len(raw_data), len(cal_raw_data), len(test_raw_data))
     return cal_raw_data, test_raw_data
 
-def get_logits_data(model_name, data_name, cal_raw_data, test_raw_data, 
-                    logits_data_dir, cal_ratio, prompt_methods, icl_methods):
+
+def resolve_logits_file(model_name, data_name, prompt_method, icl_method,
+                        logits_data_dir, sample_size, actual_size):
+    normalized_model_name = normalize_model_name(model_name)
+    suffix = build_output_suffix(sample_size, actual_size)
+    candidate_names = [f"{normalized_model_name}_{data_name}_{prompt_method}_{icl_method}{suffix}.pkl"]
+    if suffix:
+        candidate_names.append(f"{normalized_model_name}_{data_name}_{prompt_method}_{icl_method}.pkl")
+
+    tried_paths = []
+    for file_name in dict.fromkeys(candidate_names):
+        logits_file = os.path.join(logits_data_dir, file_name)
+        tried_paths.append(logits_file)
+        if os.path.exists(logits_file):
+            if file_name == candidate_names[0]:
+                print(f"Loading logits file: {logits_file}")
+            else:
+                print(f"Sample-specific logits not found, fallback to full logits file: {logits_file}")
+            return logits_file
+
+    raise FileNotFoundError(
+        "Could not find logits file. Tried:\n- " + "\n- ".join(tried_paths)
+    )
+
+
+def get_logits_data(model_name, data_name, cal_raw_data, test_raw_data,
+                    logits_data_dir, cal_ratio, prompt_methods, icl_methods, sample_size):
     """
     Get logit scores of data instances and split these scores into a calibration set and a test set accordingly.
     """
+    ordered_raw_data = cal_raw_data + test_raw_data
+    ordered_ids = [row["id"] for row in ordered_raw_data]
+    ordered_id_set = set(ordered_ids)
     logits_data_all = {}
     for m in prompt_methods:
         for fs in icl_methods:
-            logits_file = os.path.join(logits_data_dir, model_name+"_"+data_name+"_"+m+"_"+fs+".pkl")
+            logits_file = resolve_logits_file(
+                model_name, data_name, m, fs, logits_data_dir, sample_size, len(ordered_raw_data)
+            )
             with open(logits_file, 'rb') as f:
                 logits_data = pickle.load(f)
-            logits_data = [item for idx, item in enumerate(logits_data) if idx not in ids_to_remove]
-            cal_logits_data, test_logits_data = train_test_split(logits_data, train_size=cal_ratio, random_state=42)
+            logits_by_id = {item["id"]: item for item in logits_data if item["id"] in ordered_id_set}
+            missing_ids = [idx for idx in ordered_ids if idx not in logits_by_id]
+            if missing_ids:
+                raise ValueError(f"Missing logits for {len(missing_ids)} samples in {logits_file}.")
+
+            aligned_logits_data = [logits_by_id[idx] for idx in ordered_ids]
+            cal_size = len(cal_raw_data)
+            cal_logits_data = aligned_logits_data[:cal_size]
+            test_logits_data = aligned_logits_data[cal_size:]
+
             assert len(cal_logits_data) == len(cal_raw_data)
             assert len(test_logits_data) == len(test_raw_data)
+            assert all(pred["id"] == row["id"] for pred, row in zip(cal_logits_data, cal_raw_data))
+            assert all(pred["id"] == row["id"] for pred, row in zip(test_logits_data, test_raw_data))
+
             logits_data_all[m+"_"+fs] = {}
             logits_data_all[m+"_"+fs]["cal"] = cal_logits_data
             logits_data_all[m+"_"+fs]["test"] = test_logits_data
@@ -206,10 +252,14 @@ def cal_uacc(results_acc, set_sizes):
 def apply_conformal_prediction(args):
     all_data_results = {}
     for data_name in args.data_names:
-        cal_raw_data, test_raw_data = get_raw_data(args.raw_data_dir, data_name, args.cal_ratio)
-        logits_data_all = get_logits_data(args.model, data_name, cal_raw_data, test_raw_data, 
-                                          args.logits_data_dir, args.cal_ratio,
-                                          args.prompt_methods, args.icl_methods)
+        cal_raw_data, test_raw_data = get_raw_data(
+            args.raw_data_dir, data_name, args.cal_ratio, args.few_shot, args.sample_size
+        )
+        logits_data_all = get_logits_data(
+            args.model, data_name, cal_raw_data, test_raw_data,
+            args.logits_data_dir, args.cal_ratio,
+            args.prompt_methods, args.icl_methods, args.sample_size
+        )
         results_acc, E_ratios, F_ratios = cal_acc(logits_data_all, test_raw_data,
                                                   args.prompt_methods, args.icl_methods)
         test_id_to_answer = convert_id_to_ans(test_raw_data)
@@ -240,46 +290,49 @@ def apply_conformal_prediction(args):
         all_data_results[data_name]["APS_coverage"] = coverage_all_APS
         all_data_results[data_name]["UAcc_LAC"] = results_uacc_LAC
         all_data_results[data_name]["UAcc_APS"] = results_uacc_APS
-    
+
     return all_data_results
 
 def main(args):
     all_data_results = apply_conformal_prediction(args)
 
-    # calculate the average results of the two conformal prediction methods and the three prompting strategies
-    acc = []
+    acc_list = []
     for data_name in args.data_names:
-        acc.append(100 * np.mean(list(all_data_results[data_name]["Acc"].values())))
-        print(f"{data_name}_Acc: {acc[-1]:.2f}")
-    print(f"Average acc: {np.mean(acc):.2f}")
+        acc_val = 100 * np.mean(list(all_data_results[data_name]["Acc"].values()))
+        acc_list.append(acc_val)
+        print(f"{data_name}_Acc: {acc_val:.2f}")
+    print(f"Average acc: {np.mean(acc_list):.2f}\n")
 
     LAC_set_size, APS_set_size = [], []
     LAC_coverage, APS_coverage = [], []
     UAcc_LAC, UAcc_APS = [], []
+    cr_list = []
+    ss_list = []
     for data_name in args.data_names:
-        # average set size
-        LAC_set_size.append(np.mean(list(all_data_results[data_name]["LAC_set_size"].values())))
-        APS_set_size.append(np.mean(list(all_data_results[data_name]["APS_set_size"].values())))
-        # coverage rate
-        LAC_coverage.append(100 * np.mean(list(all_data_results[data_name]["LAC_coverage"].values())))
-        APS_coverage.append(100 * np.mean(list(all_data_results[data_name]["APS_coverage"].values())))
-        # UAcc
+        lac_ss = np.mean(list(all_data_results[data_name]["LAC_set_size"].values()))
+        aps_ss = np.mean(list(all_data_results[data_name]["APS_set_size"].values()))
+        avg_ss = (lac_ss + aps_ss) / 2
+        LAC_set_size.append(lac_ss)
+        APS_set_size.append(aps_ss)
+        ss_list.append(avg_ss)
+
+        lac_cr = 100 * np.mean(list(all_data_results[data_name]["LAC_coverage"].values()))
+        aps_cr = 100 * np.mean(list(all_data_results[data_name]["APS_coverage"].values()))
+        avg_cr = (lac_cr + aps_cr) / 2
+        LAC_coverage.append(lac_cr)
+        APS_coverage.append(aps_cr)
+        cr_list.append(avg_cr)
+
         UAcc_LAC.append(100 * np.mean(list(all_data_results[data_name]["UAcc_LAC"].values())))
         UAcc_APS.append(100 * np.mean(list(all_data_results[data_name]["UAcc_APS"].values())))
 
-    pred_set_size = []
-    for sz1, sz2 in zip(LAC_set_size, APS_set_size):
-        pred_set_size.append((sz1 + sz2) / 2)
     for idx, data_name in enumerate(args.data_names):
-        print(f"{data_name}_SS: {pred_set_size[idx]:.2f}")
-    print(f"Average SS: {np.mean(pred_set_size):.2f}")
+        print(f"{data_name}_SS: {ss_list[idx]:.2f}")
+    print(f"Average SS: {np.mean(ss_list):.2f}\n")
 
-    pred_coverage = []
-    for cr1, cr2 in zip(LAC_coverage, APS_coverage):
-        pred_coverage.append((cr1 + cr2) / 2)
     for idx, data_name in enumerate(args.data_names):
-        print(f"{data_name}_Coverage Rate: {pred_coverage[idx]:.2f}")
-    print(f"Average Coverage Rate: {np.mean(pred_coverage):.2f}")
+        print(f"{data_name}_Coverage Rate: {cr_list[idx]:.2f}")
+    print(f"Average Coverage Rate: {np.mean(cr_list):.2f}\n")
 
     pred_uacc = []
     for ua1, ua2 in zip(UAcc_LAC, UAcc_APS):
@@ -287,6 +340,25 @@ def main(args):
     for idx, data_name in enumerate(args.data_names):
         print(f"{data_name}_UAcc: {pred_uacc[idx]:.2f}")
     print(f"Average UAcc: {np.mean(pred_uacc):.2f}")
+
+    output_vals = []
+    for cr, acc, ss in zip(cr_list, acc_list, ss_list):
+        output_vals.append(f"{cr:.2f}")
+        output_vals.append(f"{acc:.2f}")
+        output_vals.append(f"{ss:.2f}")
+
+    output_str = " & ".join(output_vals)
+    os.makedirs(args.output_dir, exist_ok=True)
+
+    output_model_name = normalize_model_name(args.model)
+    output_suffix = f"_n{args.sample_size}" if args.sample_size and args.sample_size > 0 else ""
+    file_path = os.path.join(args.output_dir, f"{output_model_name}{output_suffix}.txt")
+
+    with open(file_path, "w", encoding="utf-8") as f:
+        f.write(output_str)
+
+    print(f"\n结果已写入文件: {file_path}")
+    print(f"文件内容: {output_str}")
 
 
 if __name__ == "__main__":
@@ -296,19 +368,25 @@ if __name__ == "__main__":
                         help="Directory where raw data are stored.")
     parser.add_argument("--logits_data_dir", type=str, default="outputs",
                         help="Directory where logits data are stored.")
-    parser.add_argument("--data_names", nargs='*', 
-                        default=['mmlu_10k', 'cosmosqa_10k', 'hellaswag_10k', 'halu_dialogue', 'halu_summarization'], 
+    parser.add_argument("--data_names", nargs='*',
+                        default=['mmlu_10k', 'cosmosqa_10k', 'hellaswag_10k', 'halu_dialogue', 'halu_summarization'],
                         help='List of datasets to be evaluated. If empty, all datasets are evaluated.')
-    parser.add_argument("--prompt_methods", nargs='*', 
-                        default=['base', 'shared', 'task'], 
+    parser.add_argument("--prompt_methods", nargs='*',
+                        default=['base', 'shared', 'task'],
                         help='List of prompting methods. If empty, all methods are evaluated.')
-    parser.add_argument("--icl_methods", nargs='*', 
-                        default=['icl1'], 
+    parser.add_argument("--icl_methods", nargs='*',
+                        default=['icl1'],
                         help='Select from icl1, icl0, icl0_cot.')
     parser.add_argument("--cal_ratio", type=float, default=0.5,
                         help="The ratio of data to be used as the calibration data.")
+    parser.add_argument("--few_shot", type=int, default=1,
+                        help="Few-shot setting used when generating logits. 0 means zero-shot.")
+    parser.add_argument("--sample_size", type=int, default=0,
+                        help="Number of evaluation examples to keep. 0 means using all eligible examples.")
     parser.add_argument("--alpha", type=float, default=0.1,
                         help="The error rate parameter.")
+    parser.add_argument("--output_dir", type=str, default=".",
+                        help="Directory to save the output txt file (default: current directory)")
     args = parser.parse_args()
 
     main(args)

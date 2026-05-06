@@ -9,15 +9,7 @@ from transformers import AutoTokenizer, AutoModelForCausalLM
 from transformers import LlamaForCausalLM, GenerationConfig
 from tqdm import tqdm
 import prompt as pt
-
-
-few_shot_exp_ids = {
-    "MMLU": [1, 3, 5, 7, 9],
-    "HellaSwag": [1, 3, 5, 7, 9],
-    "CosmosQA": [1, 3, 5, 7, 9],
-    "Halu-OpenDialKG": [5, 7, 9],
-    "Halu-CNN/DailyMail": [9]
-}
+from sample_selection import build_output_suffix, get_demo_ids_from_source, select_eval_data
 
 options = ["Answer: A", "Answer: B", "Answer: C", "Answer: D", "Answer: E", "Answer: F"]
 options_alt = ["\nA", "\nB", "\nC", "\nD", "\nE", "\nF"]
@@ -48,13 +40,14 @@ def load_model(args):
     model.eval()
     return tokenizer, model
 
-def get_fewshot_exps(data):
-    src = data[0]["source"]
+def get_fewshot_exps(data, demo_ids):
     fewshot_exps = []
-    for idx in few_shot_exp_ids[src]:
+    for idx in demo_ids:
         fewshot_exps.append(data[idx])
         assert data[idx]["id"] == idx
     return fewshot_exps
+
+
 
 def format_example(example, prompt, with_answer=False):
     # QA
@@ -216,27 +209,29 @@ def main(args):
     
     for file in all_data_files:
         data = load_data(os.path.join(args.data_path, file))
-        # get few-shot examples
+        demo_ids = get_demo_ids_from_source(data[0]["source"], args.few_shot)
         if args.few_shot > 0:
-            fewshot_exps = get_fewshot_exps(data)
+            fewshot_exps = get_fewshot_exps(data, demo_ids)
         else:
             fewshot_exps = None
+
+        eval_data = select_eval_data(data, args.sample_size, demo_ids)
         prompt_data = []
-        for datum in data:
+        for datum in eval_data:
             if args.prompt_method == "base":
                 prompt_data.append(format_base_prompt(datum, args, tokenizer, fewshot_exps=fewshot_exps))
             elif args.prompt_method == "shared":
                 prompt_data.append(format_shared_prompt(datum, args, tokenizer, fewshot_exps=fewshot_exps))
             elif args.prompt_method == "task":
                 prompt_data.append(format_task_prompt(datum, args, tokenizer, fewshot_exps=fewshot_exps))
-        # print(prompt_data[0])
-        print(f"There are {len(prompt_data)} data in {file}.")
+        print(f"There are {len(prompt_data)} evaluation data in {file}.")
         model_outputs = get_model_outputs(model, tokenizer, prompt_data, args)
 
         save_file = args.model.split("/")[-1] + "_" + file.split(".json")[0] + "_" + args.prompt_method
         save_file += "_icl" + str(args.few_shot)
         if args.cot:
             save_file += "_cot"
+        save_file += build_output_suffix(args.sample_size, len(prompt_data))
         save_file = os.path.join(args.output_dir, save_file)
 
         os.makedirs(args.output_dir, exist_ok=True)
@@ -253,6 +248,8 @@ if __name__ == "__main__":
     parser.add_argument('--output_dir', type=str, default='outputs')
     parser.add_argument('--few_shot', type=int, default=0)
     parser.add_argument('--cot', action="store_true", default=False)
+    parser.add_argument('--sample_size', type=int, default=0,
+                        help='Number of evaluation examples to keep. 0 means using all eligible examples.')
     args = parser.parse_args()
     
     main(args)
