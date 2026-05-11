@@ -1,0 +1,173 @@
+HuggingFace-Download-Accelerator是从hf下载权重的脚本
+ip是intermediate parameter中间参数，sweight是稀疏后的权重,result是最后结果
+LLM-Uncertainty-Bench是测评脚本
+ub-lowsample是减少样本后的测评jia欧本
+sparse是各类稀疏方法，magnitude和wanda是在一起的
+
+nvidia-smi
+脚本增加执行权限chmod +x mycommands.sh
+
+
+下载脚本
+nohup python hf_download.py \
+  --model Qwen/Qwen3-14B \
+  --save_dir /mnt/tidal-alsh01/usr/qinshengqian/research/c4/model
+ > /mnt/tidal-alsh01/usr/qinshengqian/research/c4/model/diary/qwen3-8b.log 2>&1 &
+
+python hf_download.py \
+  --model Salesforce/wikitext \
+  --save_dir /workspace/HuggingFace-Download-Accelerator/wiki/
+
+虚拟环境：
+HuggingFace-Download-Accelerator  hfd
+LLM-Uncertainty-Bench ub  
+
+wanda_llama2 wanda   （应该能跑千问了）
+wanda_llama3 wandal3 (llama3及以下)
+conda env remove -n 环境名
+
+远程：
+nohup /workspace/pur2.sh > /mnt/tidal-alsh01/usr/qinshengqian/research/c4/model/diary/qwen3-8b.log 2>&1 &
+
+wanda：
+先稀疏剪切
+conda activate wanda
+cd /workspace/sparse/wanda_llama2
+
+统一变量
+BASE_MODEL=/mnt/tidal-alsh01/usr/qinshengqian/research/c4/wyy/models/meta-llama__Llama-2-7b-hf
+UQBENCH_DIR=/mnt/tidal-alsh01/usr/qinshengqian/research/c4/wyx/structed_sprase/ub-lowsample
+OUT_ROOT=/mnt/tidal-alsh01/usr/qinshengqian/research/c4/wyx/structed_sprase/if/weight
+LOGITS_DIR=/mnt/tidal-alsh01/usr/qinshengqian/research/c4/wyx/structed_sprase/if/logit
+MODEL_TAG=meta-llama__Llama-2-7b-hf24_s0.5
+SAVE_DIR=$OUT_ROOT/$MODEL_TAG
+export CUDA_VISIBLE_DEVICES="2,5"
+python main.py \
+  --model "$BASE_MODEL" \
+  --prune_method wanda \
+  --sparsity_ratio 0.5 \
+  --sparsity_type 2:4 \
+  --save "$SAVE_DIR/eval_logs" \
+  --save_model "$SAVE_DIR"
+
+千问系列
+python main.py \
+  --model "$BASE_MODEL" \
+  --prune_method wanda \
+  --sparsity_ratio 0.5 \
+  --sparsity_type unstructured \
+  --seqlen 2048 \
+  --save "$SAVE_DIR/eval_logs" \
+  --save_model "$SAVE_DIR"
+
+然后切换到LLM-Uncertainty-Bench环境
+
+llama系列
+cd /workspace/LLM-Uncertainty-Bench
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+MODEL_PATH=/public_workspace/public/models/Llama-2-7b-hf
+MODEL_NAME=Llama-2-7b-hf
+
+for DATA in mmlu_10k.json cosmosqa_10k.json hellaswag_10k.json halu_dialogue.json halu_summarization.json; do
+  for PROMPT in base shared task; do
+    python generate_logits.py \
+      --model "$MODEL_PATH" \
+      --data_path data \
+      --file "$DATA" \
+      --prompt_method "$PROMPT" \
+      --few_shot 1 \
+      --output_dir /workspace/ip/logict
+  done
+done
+
+qwen系列
+for DATA in mmlu_10k.json cosmosqa_10k.json hellaswag_10k.json halu_dialogue.json halu_summarization.json; do
+  for PROMPT in base shared task; do
+    python generate_logit_slow_tk.py \
+      --model "$MODEL_PATH" \
+      --data_path data \
+      --file "$DATA" \
+      --prompt_method "$PROMPT" \
+      --few_shot 1 \
+      --output_dir /workspace/ip/logict
+  done
+done
+
+然后测评
+echo "================ $(date) Llama-2-7b-hf_wanda_s0.5 ================" | tee -a /workspace/ip/result/wanda_result.txt
+python uncertainty_quantification_via_cp.py \
+  --model "$MODEL_NAME" \
+  --raw_data_dir data \
+  --logits_data_dir /workspace/ip/logict \
+  --data_names mmlu_10k cosmosqa_10k hellaswag_10k halu_dialogue halu_summarization \
+  --prompt_methods base shared task \
+  --icl_methods icl1 \
+  2>&1 | tee -a /workspace/ip/result/wanda_result.txt
+
+python uq_newforol.py \
+  --model "Llama-2-70b-hf_wanda_s0.5" \
+  --raw_data_dir data \
+  --logits_data_dir /workspace/ip/logict \
+  --data_names mmlu_10k cosmosqa_10k hellaswag_10k halu_dialogue halu_summarization \
+  --prompt_methods base shared task \
+  --icl_methods icl1 \
+  --output_dir /workspace/ip/result
+
+
+少样本生成logic:
+这个不再严格对名字有要求
+cd /workspace/ub-lowsample
+export CUDA_VISIBLE_DEVICES=0,1
+MODEL_PATH=/workspace/ip/sweight/Llama-3.1-8B_wanda_s0.5
+MODEL_NAME=Llama-3.1-8B_wanda_s0.5
+llama
+for DATA in mmlu_10k.json cosmosqa_10k.json hellaswag_10k.json halu_dialogue.json halu_summarization.json; do
+  for PROMPT in base shared task; do
+    python generate_logits.py \
+      --model "$MODEL_PATH" \
+      --data_path data \
+      --file "$DATA" \
+      --prompt_method "$PROMPT" \
+      --few_shot 1 \
+      --output_dir /workspace/ip/logit2000 \
+      --sample_size 2000
+  done
+done
+
+qwen：
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+MODEL_PATH=/public_workspace/public/models/models--tiiuae--falcon-7b
+MODEL_NAME=models--tiiuae--falcon-7b
+for DATA in mmlu_10k.json cosmosqa_10k.json hellaswag_10k.json halu_dialogue.json halu_summarization.json; do
+  for PROMPT in base shared task; do
+    python generate_logit_slow_tk.py \
+      --model "$MODEL_PATH" \
+      --data_path data \
+      --file "$DATA" \
+      --prompt_method "$PROMPT" \
+      --few_shot 1 \
+      --output_dir /workspace/ip/logit2000 \
+      --sample_size 2000
+  done
+done
+
+
+测算cp
+MODEL_PATH=/public_workspace/public/models/Llama-2-7b-hf
+python uncertainty_quantification_via_cp.py \
+  --model "$MODEL_PATH" \
+  --raw_data_dir data \
+  --logits_data_dir /workspace/ip/ful_logit \
+  --few_shot 1 \
+  --sample_size 10000 \
+  --output_dir /workspace/ip/ful_logit
+
+MODEL_PATH=/public_workspace/public/models/Llama-2-7b-hf
+MODEL_PATH=/workspace/ip/ful_logit/
+python uq_newforol.py \
+  --model "$MODEL_PATH" \
+  --raw_data_dir data \
+  --logits_data_dir /workspace/ip/ful_logit/ \
+  --output_dir /workspace/ip/ful_logit
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKjwWJswmqvfNSvfNC/LOgWcS2S+MdHOy1dczFsJI87y 3310463386@qq.com
+公钥

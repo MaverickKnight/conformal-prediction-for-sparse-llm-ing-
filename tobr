@@ -1,0 +1,65 @@
+cd /mnt/tidal-alsh01/usr/qinshengqian/research/c4/wyx/structed_sprase/OBR/QuaRot
+export CUDA_VISIBLE_DEVICES="4,7"
+# Llama-2-7b
+python main.py \
+    --model /mnt/tidal-alsh01/usr/qinshengqian/research/c4/wyy/models/meta-llama__Llama-2-7b-hf \
+    --rotate \
+    --w_bits 4 --a_bits 4 --k_bits 4 --v_bits 4 \
+    --w_groupsize -1 --a_groupsize -1 \
+    --sparsity_ratio 0.5 \
+    --cal_dataset wikitext2 --nsamples 128 \
+    --save_qmodel_path /mnt/tidal-alsh01/usr/qinshengqian/research/c4/wyx/structed_sprase/if/weight/llama2-7b-w4a4k4-wanda50.pt \
+    --ppl_eval
+
+# Llama-3.1-8b
+cd /mnt/tidal-alsh01/usr/qinshengqian/research/c4/wyy/models/meta-llama__Llama-3.1-8B
+
+cp config.json config.json.bak
+
+python -c "
+import json
+with open('config.json', 'r') as f:
+    cfg = json.load(f)
+del cfg['rope_scaling']
+with open('config.json', 'w') as f:
+    json.dump(cfg, f, indent=2)
+print('Done')
+"
+
+cd /mnt/tidal-alsh01/usr/qinshengqian/research/c4/wyx/structed_sprase/OBR/QuaRot
+
+python main.py \
+    --model /mnt/tidal-alsh01/usr/qinshengqian/research/c4/wyy/models/meta-llama__Llama-3.1-8B \
+    --rotate \
+    --w_bits 4 --a_bits 4 --k_bits 4 --v_bits 4 \
+    --w_groupsize -1 --a_groupsize -1 \
+    --sparsity_ratio 0.5 \
+    --cal_dataset wikitext2 --nsamples 128 \
+    --save_qmodel_path /mnt/tidal-alsh01/usr/qinshengqian/research/c4/wyx/structed_sprase/if/weight/llama3-8b-w4a4k4-wanda50.pt
+cd /mnt/tidal-alsh01/usr/qinshengqian/research/c4/wyx/structed_sprase/ub-lowsample
+
+
+
+for DATA in mmlu_10k.json cosmosqa_10k.json hellaswag_10k.json halu_dialogue.json halu_summarization.json; do
+  for PROMPT in base shared task; do
+    python generate_logit_slow_tk_obr.py \
+      --model /mnt/tidal-alsh01/usr/qinshengqian/research/c4/wyy/models/meta-llama__Llama-3.1-8B \
+      --qmodel_path /mnt/tidal-alsh01/usr/qinshengqian/research/c4/wyx/structed_sprase/if/weight/llama3-8b-w4a4k4-wanda50.pt \
+      --a_bits 4 --v_bits 4 --k_bits 4 \
+      --data_path data \
+      --file "$DATA" \
+      --prompt_method "$PROMPT" \
+      --few_shot 1 \
+      --output_dir /mnt/tidal-alsh01/usr/qinshengqian/research/c4/wyx/structed_sprase/if/logit \
+      --sample_size 2000
+  done
+done
+
+MODEL_PATH=/mnt/tidal-alsh01/usr/qinshengqian/research/c4/wyx/structed_sprase/if/logit/meta-llama__Llama-3.1-8B
+python uncertainty_quantification_via_cp.py \
+  --model "$MODEL_PATH" \
+  --raw_data_dir data \
+  --logits_data_dir /mnt/tidal-alsh01/usr/qinshengqian/research/c4/wyx/structed_sprase/if/logit \
+  --few_shot 1 \
+  --sample_size 2000 \
+  --output_dir /mnt/tidal-alsh01/usr/qinshengqian/research/c4/wyx/structed_sprase/if/result

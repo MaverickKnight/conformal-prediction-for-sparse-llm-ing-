@@ -1,0 +1,92 @@
+HuggingFace-Download-Accelerator是从hf下载权重的脚本
+ip是intermediate parameter中间参数，sweight是稀疏后的权重,result是最后结果
+LLM-Uncertainty-Bench是测评脚本
+ub-lowsample是减少样本后的测评jia欧本
+sparse是各类稀疏方法，magnitude和wanda是在一起的
+
+nvidia-smi
+脚本增加执行权限chmod +x mycommands.sh
+
+虚拟环境：
+LLM-Uncertainty-Bench ub  
+ub-lowsample ub_qwen
+wanda_llama2 wanda   （应该能跑千问了）
+wanda_llama3 wandal3 (llama3及以下)
+conda env remove -n 环境名
+
+远程：
+nohup /workspace/lg.sh > /workspace/ip/diary/lg.log 2>&1 &
+
+magnitude：
+先稀疏剪切
+conda activate wanda
+cd /workspace/sparse/wanda_llama2
+
+统一变量
+BASE_MODEL=/public_workspace/public/models/Llama-2-7b-hf
+OUT_ROOT=/workspace/ip/sweight
+LOGITS_DIR=/workspace/ip/diary
+MODEL_TAG=Llama-2-7b-hf_magnitude_s0.5
+SAVE_DIR=$OUT_ROOT/$MODEL_TAG
+export CUDA_VISIBLE_DEVICES=3
+
+python main.py \
+  --model "$BASE_MODEL" \
+  --prune_method magnitude \
+  --sparsity_ratio 0.5 \
+  --sparsity_type unstructured \
+  --seqlen 2048 \
+  --save "$SAVE_DIR/eval_logs" \
+  --save_model "$SAVE_DIR"
+
+然后切换到ub-lowsample环境少样本生成logic:
+这个不再严格对名字有要求
+cd /workspace/ub-lowsample
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+MODEL_PATH=/workspace/ip/sweight/falcon-7b_magnitude_s0.5
+MODEL_NAME=falcon-7b_magnitude_s0.5
+llama：这个对模型名字限定的没那么死
+for DATA in mmlu_10k.json cosmosqa_10k.json hellaswag_10k.json halu_dialogue.json halu_summarization.json; do
+  for PROMPT in base shared task; do
+    python generate_logits.py \
+      --model "$MODEL_PATH" \
+      --data_path data \
+      --file "$DATA" \
+      --prompt_method "$PROMPT" \
+      --few_shot 1 \
+      --output_dir /workspace/ip/logic \
+      --sample_size 1000
+  done
+done
+
+qwen：
+export CUDA_VISIBLE_DEVICES=0,1,2,3
+MODEL_PATH=/workspace/ip/sweight/Mathstral-7B-v0.1_magnitude_s0.5
+MODEL_NAME=Mathstral-7B-v0.1_magnitude_s0.5
+for DATA in mmlu_10k.json cosmosqa_10k.json hellaswag_10k.json halu_dialogue.json halu_summarization.json; do
+  for PROMPT in base shared task; do
+    python generate_logit_slow_tk.py \
+      --model "$MODEL_PATH" \
+      --data_path data \
+      --file "$DATA" \
+      --prompt_method "$PROMPT" \
+      --few_shot 1 \
+      --output_dir /workspace/ip/logic1000 \
+      --sample_size 1000
+  done
+done
+
+
+测算cp
+MODEL_PATH=/workspace/ip/sweight/falcon-7b_magnitude_s0.5
+python uncertainty_quantification_via_cp.py \
+  --model "$MODEL_PATH" \
+  --raw_data_dir data \
+  --logits_data_dir /workspace/ip/logic1000 \
+  --few_shot 1 \
+  --sample_size 1000 \
+  --output_dir /workspace/ip/result1000
+
+
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKjwWJswmqvfNSvfNC/LOgWcS2S+MdHOy1dczFsJI87y 3310463386@qq.com
+公钥
