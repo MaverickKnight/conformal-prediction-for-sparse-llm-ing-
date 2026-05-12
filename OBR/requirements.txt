@@ -1,0 +1,30 @@
+accelerate==1.7.0
+datasets==3.6.0
+huggingface-hub==0.32.4
+lm_eval==0.4.2
+peft==0.7.1
+seaborn==0.13.2
+sentencepiece==0.2.0
+tokenizers==0.15.2
+transformers==4.36.2
+
+
+conda create -n obr python=3.10 -y
+conda activate obr
+
+# PyTorch（根据你的CUDA版本，以CUDA 11.8为例）
+pip install torch==2.1.0 torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121
+
+# OBR依赖
+pip install transformers==4.36.2 accelerate==1.7.0 datasets==3.6.0 \
+    huggingface-hub==0.32.4 lm_eval==0.4.2 peft==0.7.1 \
+    seaborn==0.13.2 sentencepiece==0.2.0 tokenizers==0.15.2
+
+# fast-hadamard-transform（QuaRot旋转必须）
+pip install fast-hadamard-transform
+
+# 1. 降级 numpy
+pip install "numpy<2"
+
+# 2. 修复 pkg_resources
+pip install setuptools --upgrade
